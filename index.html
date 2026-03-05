@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+
+<html lang="es">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>WMS Control · Almacenes · 9 Plantas</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700;800;900&display=swap" rel="stylesheet"/>
+<!-- React 18 + Babel (sin build step, funciona directo en navegador) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body, #root { height: 100%; }
+body {
+font-family: 'Montserrat', 'Segoe UI', sans-serif;
+background: #F4F6F8;
+color: #0F172A;
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: #F1F5F9; }
+::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 99px; }
+
+/* Animación de entrada */
+@keyframes fadeUp {
+from { opacity: 0; transform: translateY(12px); }
+to { opacity: 1; transform: translateY(0); }
+}
+.fade-up { animation: fadeUp .35s ease both; }
+
+/* Spinner */
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinner {
+width: 40px; height: 40px; border: 3px solid #E2E8F0;
+border-top-color: #1E3A8A; border-radius: 50%;
+animation: spin .8s linear infinite;
+}
+
+/* Pulse badge */
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+.pulse { animation: pulse 2s ease infinite; }
+
+button { font-family: inherit; cursor: pointer; }
+</style>
+
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useMemo, useCallback } = React;
+
+// ─── CONFIG ──────────────────────────────────────────────────────
+const SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQH3UlW2Jm6b61DGz--Zu7VwnPzigdiTuyzvu3BXRBhKaj3gEnFSSxrbfAVowH7pVSuusrUkMjr1uC5/pub?gid=0&single=true&output=csv";
+
+const REFRESH_MS = 60 * 1000; // Refresco cada 60 segundos
+
+// Definición de plantas — IDs deben coincidir con columna Planta_ID del Sheet
+const PLANTAS = [
+{ id: "CLER", nombre: "Lerma", racks: 8, niveles: 5, posXRack: 10, region: "Centro" },
+{ id: "CPAC", nombre: "Mochis", racks: 6, niveles: 4, posXRack: 8, region: "Norte" },
+{ id: "CMTY", nombre: "Monterrey", racks: 10, niveles: 6, posXRack: 12, region: "Norte" },
+{ id: "CGDL", nombre: "Guadalajara", racks: 9, niveles: 5, posXRack: 10, region: "Occidente" },
+{ id: "CGOL", nombre: "Veracruz", racks: 5, niveles: 4, posXRack: 8, region: "Sureste" },
+{ id: "CIXT", nombre: "Ixtapaluca", racks: 7, niveles: 5, posXRack: 10, region: "Centro" },
+{ id: "CTUX", nombre: "Tuxtla", racks: 6, niveles: 4, posXRack: 8, region: "Sureste" },
+{ id: "CSUR", nombre: "Mérida", racks: 5, niveles: 4, posXRack: 8, region: "Sureste" },
+{ id: "CLEO", nombre: "León", racks: 8, niveles: 5, posXRack: 10, region: "Centro" },
+];
+
+// ─── CSV PARSER ───────────────────────────────────────────────────
+// Maneja comas dentro de comillas y caracteres especiales
+const parseCSV = (text) => {
+const lines = text.trim().split(/\r?\n/);
+if (lines.length < 2) return [];
+const cleanCell = (s) => s.trim().replace(/^"|"$/g, '').trim();
+const splitLine = (line) => {
+const result = []; let cur = ''; let inQ = false;
+for (let i = 0; i < line.length; i++) {
+const ch = line[i];
+if (ch === '"') { inQ = !inQ; continue; }
+if (ch === ',' && !inQ) { result.push(cleanCell(cur)); cur = ''; continue; }
+cur += ch;
+}
+result.push(cleanCell(cur));
+return result;
+};
+const headers = splitLine(lines[0]);
+return lines.slice(1).map(line => {
+const vals = splitLine(line);
+return Object.fromEntries(headers.map((h, i) => [h, vals[i] ?? '']));
+}).filter(row => Object.values(row).some(v => v !== ''));
+};
+
+// CSV rows → estado de racks anidado { plantaId: { rack: { nivel: { pos: {status,sku,qty} } } } }
+const csvToRacksState = (filas) => {
+const state = {};
+filas.forEach(f => {
+const pid = (f['Planta_ID'] || '').trim();
+const r = (f['Rack_ID'] || '').trim();
+const n = (f['Nivel'] || '').trim();
+const pos = (f['Posicion'] || '').trim();
+const est = (f['Estado'] || '').trim().toLowerCase();
+const sku = (f['SKU'] || '').trim();
+const qty = parseInt(f['Cantidad'] || '0') || 0;
+if (!pid || !r || !n || !pos) return;
+if (!state[pid]) state[pid] = {};
+if (!state[pid][r]) state[pid][r] = {};
+if (!state[pid][r][n]) state[pid][r][n] = {};
+state[pid][r][n][pos] = {
+status: est === 'ocupado' ? 'ocupado' : 'vacio',
+sku: sku || null,
+qty
+};
+});
+return state;
+};
+
+// ─── HELPERS ──────────────────────────────────────────────────────
+const getStats = (plantaId, plantaDef, racksState) => {
+let total = 0, ocupadas = 0;
+for (let r = 1; r <= plantaDef.racks; r++)
+for (let n = 1; n <= plantaDef.niveles; n++)
+for (let pos = 1; pos <= plantaDef.posXRack; pos++) {
+total++;
+const key_r = String(r);
+const key_n = String(n);
+const key_pos = String(pos);
+if (racksState[plantaId]?.[key_r]?.[key_n]?.[key_pos]?.status === 'ocupado') ocupadas++;
+}
+return { total, ocupadas, vacias: total - ocupadas, pct: total ? Math.round((ocupadas / total) * 100) : 0 };
+};
+
+const sc = (pct) => pct >= 90 ? '#EF4444' : pct >= 75 ? '#F59E0B' : '#10B981';
+const sl = (pct) => pct >= 90 ? 'Crítico' : pct >= 75 ? 'Alerta' : 'Normal';
+const sb = (pct) => pct >= 90 ? '#FEF2F2' : pct >= 75 ? '#FFFBEB' : '#F0FDF4';
+
+// ─── COMPONENTES ──────────────────────────────────────────────────
+
+function KpiCard({ label, value, sub, icon, accent, delay = 0 }) {
+return (
+<div className="fade-up" style={{
+animationDelay: `${delay}ms`,
+background: '#fff', borderRadius: 16, padding: '22px 24px',
+boxShadow: '0 1px 3px rgba(30,58,138,.07), 0 4px 20px rgba(30,58,138,.06)',
+display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 155,
+borderTop: `3px solid ${accent}`
+}}>
+<div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+<span style={{ fontSize: 10, fontWeight: 700, color: '#64748B', textTransform: 'uppercase', letterSpacing: '.08em' }}>{label}</span>
+<span style={{ fontSize: 20 }}>{icon}</span>
+</div>
+<div style={{ fontSize: 30, fontWeight: 900, color: '#1E3A8A', lineHeight: 1 }}>{value}</div>
+{sub && <div style={{ fontSize: 11, color: '#94A3B8', marginTop: 2 }}>{sub}</div>}
+</div>
+);
+}
+
+function MiniBar({ pct }) {
+return (
+<div style={{ background: '#E2E8F0', borderRadius: 99, height: 6, width: '100%', overflow: 'hidden' }}>
+<div style={{ width: `${pct}%`, height: '100%', background: sc(pct), borderRadius: 99, transition: 'width .5s ease' }} />
+</div>
+);
+}
+
+function PlantaCard({ planta, stats, onClick, selected }) {
+return (
+<div onClick={onClick} style={{
+background: '#fff', borderRadius: 14, padding: '18px 20px', cursor: 'pointer',
+boxShadow: selected
+? '0 0 0 2px #1E3A8A, 0 6px 24px rgba(30,58,138,.18)'
+: '0 1px 3px rgba(30,58,138,.06), 0 2px 10px rgba(30,58,138,.05)',
+transition: 'box-shadow .2s, transform .15s',
+transform: selected ? 'translateY(-3px)' : 'none',
+borderLeft: `4px solid ${sc(stats.pct)}`
+}}>
+<div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 }}>
+<div>
+<div style={{ fontWeight: 800, fontSize: 14, color: '#1E3A8A' }}>{planta.nombre}</div>
+<div style={{ fontSize: 10, color: '#94A3B8', marginTop: 2, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '.06em' }}>{planta.region}</div>
+</div>
+<div style={{ background: sb(stats.pct), color: sc(stats.pct), fontSize: 9, fontWeight: 800, padding: '3px 9px', borderRadius: 99, textTransform: 'uppercase', letterSpacing: '.07em' }}>
+{sl(stats.pct)}
+</div>
+</div>
+<div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginBottom: 10 }}>
+<span style={{ fontSize: 34, fontWeight: 900, color: '#0F172A', lineHeight: 1 }}>{stats.pct}<span style={{ fontSize: 16, fontWeight: 600, color: '#64748B' }}>%</span></span>
+<div style={{ textAlign: 'right' }}>
+<div style={{ fontSize: 11, color: '#10B981', fontWeight: 700 }}>▪ {stats.vacias.toLocaleString()} libres</div>
+<div style={{ fontSize: 11, color: '#94A3B8', fontWeight: 500 }}>▪ {stats.ocupadas.toLocaleString()} ocup.</div>
+</div>
+</div>
+<MiniBar pct={stats.pct} />
+<div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 10, color: '#CBD5E1', fontWeight: 600 }}>
+<span>{planta.racks}R × {planta.niveles}N × {planta.posXRack}P</span>
+<span>{stats.total.toLocaleString()} pos.</span>
+</div>
+</div>
+);
+}
+
+function HorizontalBar({ label, pct, value, total }) {
+return (
+<div style={{ marginBottom: 10 }}>
+<div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+<span style={{ fontSize: 12, fontWeight: 700, color: '#1E3A8A' }}>{label}</span>
+<span style={{ fontSize: 11, color: '#64748B' }}>{value.toLocaleString()} / {total.toLocaleString()}</span>
+</div>
+<div style={{ background: '#E2E8F0', borderRadius: 99, height: 8, overflow: 'hidden' }}>
+<div style={{ width: `${pct}%`, height: '100%', background: sc(pct), borderRadius: 99, transition: 'width .6s ease' }} />
+</div>
+<div style={{ textAlign: 'right', fontSize: 10, color: sc(pct), fontWeight: 800, marginTop: 2 }}>{pct}%</div>
+</div>
+);
+}
+
+function RackVisual({ plantaId, plantaDef, racksState }) {
+const [hoveredCell, setHoveredCell] = useState(null);
+const [activeRack, setActiveRack] = useState(1);
+
+const rackKey = String(activeRack);
+const rack = racksState[plantaId]?.[rackKey] || {};
+
+const getRackPct = (r) => {
+let rOcup = 0, rTot = 0;
+const rk = String(r);
+for (let n = 1; n <= plantaDef.niveles; n++) {
+const nk = String(n);
+for (let pos = 1; pos <= plantaDef.posXRack; pos++) {
+rTot++;
+if (racksState[plantaId]?.[rk]?.[nk]?.[String(pos)]?.status === 'ocupado') rOcup++;
+}
+}
+return rTot ? Math.round((rOcup / rTot) * 100) : 0;
+};
+
+return (
+<div style={{ background: '#fff', borderRadius: 16, padding: 24, boxShadow: '0 1px 3px rgba(30,58,138,.07), 0 4px 16px rgba(30,58,138,.06)' }}>
+
+{/* Selector rack */}
+<div style={{ display: 'flex', gap: 6, marginBottom: 20, flexWrap: 'wrap', alignItems: 'center' }}>
+<span style={{ fontSize: 10, fontWeight: 800, color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '.08em', marginRight: 4 }}>Rack:</span>
+{Array.from({ length: plantaDef.racks }, (_, i) => i + 1).map(r => {
+const rPct = getRackPct(r);
+return (
+<button key={r} onClick={() => setActiveRack(r)} style={{
+padding: '5px 13px', borderRadius: 8, border: 'none', fontSize: 12, fontWeight: 800,
+background: activeRack === r ? '#1E3A8A' : '#F1F5F9',
+color: activeRack === r ? '#fff' : '#64748B',
+position: 'relative', transition: 'all .15s',
+boxShadow: activeRack === r ? '0 2px 8px rgba(30,58,138,.3)' : 'none'
+}}>
+R{r}
+<span style={{
+position: 'absolute', bottom: -4, left: '50%', transform: 'translateX(-50%)',
+width: 7, height: 7, borderRadius: '50%',
+background: sc(rPct), border: '1.5px solid #fff',
+display: 'block'
+}}/>
+</button>
+);
+})}
+</div>
+
+{/* Etiqueta rack activo */}
+<div style={{ marginBottom: 14, padding: '8px 14px', background: '#F8FAFC', borderRadius: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+<span style={{ fontSize: 12, fontWeight: 700, color: '#1E3A8A' }}>Rack {activeRack} — {plantaDef.nombre}</span>
+<span style={{ fontSize: 11, color: sc(getRackPct(activeRack)), fontWeight: 800 }}>{getRackPct(activeRack)}% ocupado</span>
+</div>
+
+{/* Grid niveles × posiciones */}
+<div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+{Array.from({ length: plantaDef.niveles }, (_, ni) => plantaDef.niveles - ni).map(nivel => {
+const nk = String(nivel);
+return (
+<div key={nivel} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+<div style={{ fontSize: 10, fontWeight: 800, color: '#94A3B8', width: 26, textAlign: 'center', flexShrink: 0, background: '#F8FAFC', borderRadius: 5, padding: '3px 0' }}>
+N{nivel}
+</div>
+<div style={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>
+{Array.from({ length: plantaDef.posXRack }, (_, pi) => pi + 1).map(pos => {
+const pk = String(pos);
+const cell = rack[nk]?.[pk];
+const isOcupado = cell?.status === 'ocupado';
+const cellKey = `${activeRack}-${nivel}-${pos}`;
+const isHov = hoveredCell === cellKey;
+return (
+<div
+key={pos}
+onMouseEnter={() => setHoveredCell(cellKey)}
+onMouseLeave={() => setHoveredCell(null)}
+title={isOcupado ? `${cell.sku || 'Sin SKU'} · ${cell.qty} pzas` : `P${pos} · Vacío`}
+style={{
+width: 32, height: 32, borderRadius: 6, flexShrink: 0,
+background: isOcupado
+? (isHov ? '#1d4ed8' : '#1E3A8A')
+: (isHov ? '#DBEAFE' : '#F1F5F9'),
+border: isOcupado ? 'none' : '1.5px dashed #CBD5E1',
+display: 'flex', alignItems: 'center', justifyContent: 'center',
+fontSize: 9, fontWeight: 700,
+color: isOcupado ? '#BFDBFE' : '#CBD5E1',
+transition: 'all .12s',
+transform: isHov ? 'scale(1.15)' : 'scale(1)',
+boxShadow: isHov && isOcupado ? '0 4px 14px rgba(30,58,138,.4)' : 'none',
+cursor: 'default'
+}}
+>
+{pos}
+</div>
+);
+})}
+</div>
+</div>
+);
+})}
+</div>
+
+{/* Leyenda */}
+<div style={{ display: 'flex', gap: 20, marginTop: 18, paddingTop: 16, borderTop: '1px solid #F1F5F9', flexWrap: 'wrap' }}>
+<div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+<div style={{ width: 14, height: 14, background: '#1E3A8A', borderRadius: 3 }}/>
+<span style={{ fontSize: 11, color: '#64748B', fontWeight: 500 }}>Ocupado</span>
+</div>
+<div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+<div style={{ width: 14, height: 14, background: '#F1F5F9', border: '1.5px dashed #CBD5E1', borderRadius: 3 }}/>
+<span style={{ fontSize: 11, color: '#64748B', fontWeight: 500 }}>Vacío</span>
+</div>
+<span style={{ marginLeft: 'auto', fontSize: 10, color: '#CBD5E1' }}>Hover para ver SKU</span>
+</div>
+</div>
+);
+}
+
+// ─── APP PRINCIPAL ────────────────────────────────────────────────
+function App() {
+const [racksState, setRacksState] = useState({});
+const [loading, setLoading] = useState(true);
+const [error, setError] = useState(null);
+const [lastUpdate, setLastUpdate] = useState(null);
+const [rawRowCount, setRawRowCount] = useState(0);
+const [vista, setVista] = useState('dashboard');
+const [plantaSel, setPlantaSel] = useState('CMTY');
+const [countdown, setCountdown] = useState(REFRESH_MS / 1000);
+
+// ── Fetch datos desde Google Sheets CSV
+const fetchData = useCallback(async () => {
+try {
+const url = `${SHEET_CSV_URL}&_cb=${Date.now()}`;
+const res = await fetch(url);
+if (!res.ok) throw new Error(`HTTP ${res.status}`);
+const text = await res.text();
+const filas = parseCSV(text);
+setRawRowCount(filas.length);
+setRacksState(csvToRacksState(filas));
+setLastUpdate(new Date().toLocaleTimeString('es-MX'));
+setError(null);
+} catch (e) {
+setError(`No se pudo cargar: ${e.message}`);
+} finally {
+setLoading(false);
+setCountdown(REFRESH_MS / 1000);
+}
+}, []);
+
+useEffect(() => {
+fetchData();
+const interval = setInterval(fetchData, REFRESH_MS);
+return () => clearInterval(interval);
+}, [fetchData]);
+
+// Contador regresivo hasta próximo refresco
+useEffect(() => {
+const t = setInterval(() => setCountdown(c => c > 0 ? c - 1 : 0), 1000);
+return () => clearInterval(t);
+}, []);
+
+// Stats por planta
+const statsMap = useMemo(() =>
+Object.fromEntries(PLANTAS.map(p => [p.id, getStats(p.id, p, racksState)])),
+[racksState]
+);
+
+const globalStats = useMemo(() => {
+let total = 0, ocupadas = 0;
+Object.values(statsMap).forEach(s => { total += s.total; ocupadas += s.ocupadas; });
+return { total, ocupadas, vacias: total - ocupadas, pct: total ? Math.round((ocupadas / total) * 100) : 0 };
+}, [statsMap]);
+
+const criticas = PLANTAS.filter(p => statsMap[p.id].pct >= 90).length;
+const alertas = PLANTAS.filter(p => statsMap[p.id].pct >= 75 && statsMap[p.id].pct < 90).length;
+const plantaDef = PLANTAS.find(p => p.id === plantaSel);
+
+// ── LOADING ──
+if (loading) return (
+<div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', gap: 20, background: '#F4F6F8' }}>
+<div className="spinner"/>
+<div style={{ fontSize: 14, fontWeight: 700, color: '#1E3A8A' }}>Cargando datos desde Google Sheets…</div>
+<div style={{ fontSize: 12, color: '#94A3B8' }}>Conectando con las 9 plantas</div>
+</div>
+);
+
+return (
+<div style={{ fontFamily: "'Montserrat','Segoe UI',sans-serif", background: '#F4F6F8', minHeight: '100vh' }}>
+
+{/* ── TOPBAR ── */}
+<div style={{
+background: 'linear-gradient(135deg,#0f172a 0%,#1E3A8A 100%)',
+padding: '0 24px', display: 'flex', alignItems: 'center',
+justifyContent: 'space-between', height: 60,
+boxShadow: '0 2px 16px rgba(15,23,42,.35)', position: 'sticky', top: 0, zIndex: 50
+}}>
+<div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+<div style={{ background: 'rgba(255,255,255,.12)', borderRadius: 10, padding: '7px 10px', fontSize: 20 }}>🏭</div>
+<div>
+<div style={{ color: '#fff', fontWeight: 900, fontSize: 14, letterSpacing: '-.02em' }}>WMS Control · Almacenes</div>
+<div style={{ color: '#93C5FD', fontSize: 10, fontWeight: 600 }}>9 Plantas · México</div>
+</div>
+</div>
+
+<div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+{/* Status indicator */}
+{error ? (
+<div style={{ background: '#FEF2F2', color: '#EF4444', fontSize: 10, fontWeight: 700, padding: '4px 10px', borderRadius: 99, border: '1px solid #FECACA' }}>
+⚠ {error}
+</div>
+) : (
+<div style={{ background: 'rgba(16,185,129,.15)', color: '#6EE7B7', fontSize: 10, fontWeight: 700, padding: '4px 12px', borderRadius: 99, border: '1px solid rgba(16,185,129,.25)', display: 'flex', gap: 5, alignItems: 'center' }}>
+<span className="pulse" style={{ width: 6, height: 6, background: '#10B981', borderRadius: '50%', display: 'inline-block' }}/>
+LIVE · {rawRowCount} registros · próximo en {countdown}s
+</div>
+)}
+
+{['dashboard','racks'].map(v => (
+<button key={v} onClick={() => setVista(v)} style={{
+padding: '6px 16px', borderRadius: 8, border: 'none', fontSize: 11, fontWeight: 700,
+background: vista === v ? 'rgba(255,255,255,.18)' : 'transparent',
+color: vista === v ? '#fff' : '#93C5FD', transition: 'all .2s'
+}}>
+{v === 'dashboard' ? '📊 Dashboard' : '🗄️ Racks'}
+</button>
+))}
+
+<button onClick={fetchData} style={{
+padding: '6px 13px', borderRadius: 8, border: '1px solid rgba(255,255,255,.2)',
+background: 'transparent', color: '#BFDBFE', fontSize: 11, fontWeight: 700
+}}>⟳ Ahora</button>
+</div>
+</div>
+
+{/* ── BANNER ERROR ── */}
+{error && (
+<div style={{ background: '#FEF2F2', borderBottom: '1px solid #FECACA', padding: '10px 24px', textAlign: 'center', fontSize: 12, color: '#991B1B', fontWeight: 600 }}>
+⚠️ {error} — Los datos mostrados son de la última carga exitosa ({lastUpdate || 'N/A'})
+</div>
+)}
+
+<div style={{ padding: '24px', maxWidth: 1400, margin: '0 auto' }}>
+
+{/* ════════════ DASHBOARD VIEW ════════════ */}
+{vista === 'dashboard' && (
+<div className="fade-up">
+
+{/* Última actualización */}
+<div style={{ marginBottom: 18, display: 'flex', alignItems: 'center', gap: 8 }}>
+<span style={{ fontSize: 11, color: '#94A3B8', fontWeight: 600 }}>
+📡 Fuente: Google Sheets · Última carga: <strong style={{ color: '#64748B' }}>{lastUpdate || '—'}</strong>
+{' · '}{rawRowCount} filas leídas
+</span>
+</div>
+
+{/* KPI Row */}
+<div style={{ display: 'flex', gap: 14, marginBottom: 24, flexWrap: 'wrap' }}>
+<KpiCard label="Posiciones Totales" value={globalStats.total.toLocaleString()} sub="9 plantas activas" icon="📦" accent="#1E3A8A" delay={0}/>
+<KpiCard label="Ocupación Global" value={`${globalStats.pct}%`} sub={`${globalStats.ocupadas.toLocaleString()} posiciones`} icon="📈" accent={sc(globalStats.pct)} delay={60}/>
+<KpiCard label="Espacios Libres" value={globalStats.vacias.toLocaleString()} sub="Disponibles ahora" icon="✅" accent="#10B981" delay={120}/>
+<KpiCard label="Plantas Críticas" value={criticas} sub="Ocupación ≥ 90%" icon="🔴" accent="#EF4444" delay={180}/>
+<KpiCard label="En Alerta" value={alertas} sub="Ocupación 75–89%" icon="🟡" accent="#F59E0B" delay={240}/>
+</div>
+
+{/* Barra global */}
+<div style={{ background: '#fff', borderRadius: 16, padding: '20px 24px', marginBottom: 24, boxShadow: '0 1px 3px rgba(30,58,138,.06), 0 4px 16px rgba(30,58,138,.05)' }}>
+<div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+<span style={{ fontSize: 13, fontWeight: 700, color: '#1E3A8A' }}>Ocupación Global Consolidada</span>
+<span style={{ fontSize: 24, fontWeight: 900, color: sc(globalStats.pct) }}>{globalStats.pct}%</span>
+</div>
+<div style={{ background: '#E2E8F0', borderRadius: 99, height: 14, overflow: 'hidden' }}>
+<div style={{ width: `${globalStats.pct}%`, height: '100%', background: `linear-gradient(90deg,#1E3A8A,${sc(globalStats.pct)})`, borderRadius: 99, transition: 'width .8s ease' }}/>
+</div>
+<div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 10, color: '#CBD5E1', fontWeight: 700 }}>
+<span>0%</span>
+<span style={{ color: '#F59E0B' }}>▲ ALERTA 75%</span>
+<span style={{ color: '#EF4444' }}>▲ CRÍTICO 90%</span>
+<span>100%</span>
+</div>
+</div>
+
+{/* Grid principal */}
+<div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 340px', gap: 20, alignItems: 'start' }}>
+
+{/* Cards plantas */}
+<div>
+<div style={{ fontSize: 11, fontWeight: 800, color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '.09em', marginBottom: 14 }}>Estado por Planta</div>
+<div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(230px,1fr))', gap: 12 }}>
+{PLANTAS.map((p, i) => (
+<div key={p.id} className="fade-up" style={{ animationDelay: `${i * 50}ms` }}>
+<PlantaCard planta={p} stats={statsMap[p.id]}
+onClick={() => { setPlantaSel(p.id); setVista('racks'); }}
+selected={plantaSel === p.id}/>
+</div>
+))}
+</div>
+</div>
+
+{/* Panel lateral */}
+<div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+
+{/* Ranking */}
+<div style={{ background: '#fff', borderRadius: 16, padding: '20px 22px', boxShadow: '0 1px 3px rgba(30,58,138,.06), 0 4px 16px rgba(30,58,138,.05)' }}>
+<div style={{ fontSize: 11, fontWeight: 800, color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '.09em', marginBottom: 16 }}>Ranking Ocupación</div>
+{[...PLANTAS].sort((a,b) => statsMap[b.id].pct - statsMap[a.id].pct).map(p => (
+<HorizontalBar key={p.id} label={p.nombre} pct={statsMap[p.id].pct}
+value={statsMap[p.id].ocupadas} total={statsMap[p.id].total}/>
+))}
+</div>
+
+{/* Alertas críticas */}
+{criticas > 0 && (
+<div style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 14, padding: '16px 20px' }}>
+<div style={{ fontSize: 11, fontWeight: 900, color: '#EF4444', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '.07em' }}>🔴 Atención Inmediata</div>
+{PLANTAS.filter(p => statsMap[p.id].pct >= 90).map(p => (
+<div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid #FEE2E2', fontSize: 13 }}>
+<span style={{ fontWeight: 700, color: '#991B1B' }}>{p.nombre}</span>
+<span style={{ fontWeight: 900, color: '#EF4444' }}>{statsMap[p.id].pct}%</span>
+</div>
+))}
+</div>
+)}
+
+{/* Alertas amarillas */}
+{alertas > 0 && (
+<div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: 14, padding: '16px 20px' }}>
+<div style={{ fontSize: 11, fontWeight: 900, color: '#D97706', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '.07em' }}>🟡 En Seguimiento</div>
+{PLANTAS.filter(p => statsMap[p.id].pct >= 75 && statsMap[p.id].pct < 90).map(p => (
+<div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid #FEF3C7', fontSize: 13 }}>
+<span style={{ fontWeight: 700, color: '#92400E' }}>{p.nombre}</span>
+<span style={{ fontWeight: 900, color: '#F59E0B' }}>{statsMap[p.id].pct}%</span>
+</div>
+))}
+</div>
+)}
+
+{/* Sin datos */}
+{rawRowCount === 0 && !error && (
+<div style={{ background: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: 14, padding: '16px 20px' }}>
+<div style={{ fontSize: 12, fontWeight: 700, color: '#1E40AF', marginBottom: 8 }}>ℹ️ Sin registros en el Sheet</div>
+<p style={{ fontSize: 12, color: '#3B82F6', lineHeight: 1.6 }}>
+El dashboard está conectado correctamente pero la hoja no tiene filas de datos aún.
+Agrega registros con los IDs de planta correctos y se mostrarán automáticamente.
+</p>
+<div style={{ marginTop: 10, fontSize: 11, color: '#60A5FA', fontFamily: 'monospace' }}>
+IDs válidos: CLER, CPAC, CMTY, CGDL, CGOL, CIXT, CTUX, CSUR, CLEO
+</div>
+</div>
+)}
+</div>
+</div>
+</div>
+)}
+
+{/* ════════════ RACKS VIEW ════════════ */}
+{vista === 'racks' && (
+<div className="fade-up">
+
+{/* Selector planta */}
+<div style={{ display: 'flex', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
+{PLANTAS.map(p => (
+<button key={p.id} onClick={() => setPlantaSel(p.id)} style={{
+padding: '7px 16px', borderRadius: 10, border: 'none', fontSize: 11, fontWeight: 800, transition: 'all .15s',
+background: plantaSel === p.id ? '#1E3A8A' : '#fff',
+color: plantaSel === p.id ? '#fff' : '#475569',
+boxShadow: plantaSel === p.id ? '0 2px 12px rgba(30,58,138,.35)' : '0 1px 3px rgba(0,0,0,.07)'
+}}>
+<span style={{ fontSize: 9, opacity: .75, marginRight: 4 }}>{statsMap[p.id].pct}%</span>
+{p.nombre}
+<span style={{ display: 'inline-block', marginLeft: 6, width: 7, height: 7, borderRadius: '50%', background: sc(statsMap[p.id].pct), verticalAlign: 'middle' }}/>
+</button>
+))}
+</div>
+
+{/* KPIs planta */}
+<div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
+<KpiCard label="Planta" value={plantaDef.nombre} sub={plantaDef.region} icon="🏭" accent="#1E3A8A"/>
+<KpiCard label="Ocupación" value={`${statsMap[plantaSel].pct}%`} sub="de capacidad" icon="📊" accent={sc(statsMap[plantaSel].pct)}/>
+<KpiCard label="Ocupadas" value={statsMap[plantaSel].ocupadas.toLocaleString()} sub="posiciones" icon="📦" accent="#1E3A8A"/>
+<KpiCard label="Vacías" value={statsMap[plantaSel].vacias.toLocaleString()} sub="disponibles" icon="🟢" accent="#10B981"/>
+<KpiCard label="Estructura" value={`${plantaDef.racks}×${plantaDef.niveles}×${plantaDef.posXRack}`} sub="Racks×Niv×Pos" icon="🗄️" accent="#64748B"/>
+</div>
+
+<div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 270px', gap: 20 }}>
+<RackVisual plantaId={plantaSel} plantaDef={plantaDef} racksState={racksState}/>
+
+{/* Panel lateral racks */}
+<div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+
+{/* Calor por rack */}
+<div style={{ background: '#fff', borderRadius: 16, padding: '20px', boxShadow: '0 1px 3px rgba(30,58,138,.06), 0 4px 16px rgba(30,58,138,.05)' }}>
+<div style={{ fontSize: 11, fontWeight: 800, color: '#94A3B8', textTransform: 'uppercase', letterSpacing: '.09em', marginBottom: 14 }}>Calor por Rack</div>
+{Array.from({ length: plantaDef.racks }, (_, i) => i + 1).map(r => {
+let rOcup = 0, rTot = 0;
+const rk = String(r);
+for (let n = 1; n <= plantaDef.niveles; n++) {
+const nk = String(n);
+for (let pos = 1; pos <= plantaDef.posXRack; pos++) {
+rTot++;
+if (racksState[plantaSel]?.[rk]?.[nk]?.[String(pos)]?.status === 'ocupado') rOcup++;
+}
+}
+const rPct = rTot ? Math.round((rOcup / rTot) * 100) : 0;
+return (
+<div key={r} style={{ marginBottom: 9 }}>
+<div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
+<span style={{ fontSize: 11, fontWeight: 700, color: '#475569' }}>Rack {r}</span>
+<span style={{ fontSize: 11, fontWeight: 800, color: sc(rPct) }}>{rPct}%</span>
+</div>
+<div style={{ background: '#E2E8F0', borderRadius: 99, height: 7, overflow: 'hidden' }}>
+<div style={{ width: `${rPct}%`, height: '100%', background: sc(rPct), borderRadius: 99, transition: 'width .5s ease' }}/>
+</div>
+</div>
+);
+})}
+</div>
+
+{/* Info conexión */}
+<div style={{ background: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: 14, padding: '16px' }}>
+<div style={{ fontSize: 11, fontWeight: 800, color: '#1E40AF', marginBottom: 10, textTransform: 'uppercase', letterSpacing: '.07em' }}>📡 Fuente de datos</div>
+{[
+['Origen', 'Google Sheets CSV'],
+['Refresco', 'Cada 60 seg.'],
+['Registros', `${rawRowCount} filas`],
+['Última sync', lastUpdate || '—'],
+].map(([k, v]) => (
+<div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', borderBottom: '1px solid #DBEAFE', fontSize: 11 }}>
+<span style={{ color: '#94A3B8' }}>{k}</span>
+<span style={{ fontWeight: 700, color: '#1E3A8A' }}>{v}</span>
+</div>
+))}
+<button onClick={fetchData} style={{
+marginTop: 12, width: '100%', padding: '9px', borderRadius: 9, border: 'none',
+background: '#1E3A8A', color: '#fff', fontSize: 12, fontWeight: 800
+}}>⟳ Forzar refresco</button>
+</div>
+
+</div>
+</div>
+</div>
+)}
+</div>
+
+{/* Footer */}
+<div style={{ padding: '20px 24px', textAlign: 'center', fontSize: 11, color: '#CBD5E1', borderTop: '1px solid #E2E8F0', marginTop: 40, background: '#fff' }}>
+<strong style={{ color: '#94A3B8' }}>WMS Dashboard</strong> · Control de Almacenes · 9 Plantas · México
+<span style={{ margin: '0 10px', color: '#E2E8F0' }}>|</span>
+Datos: Google Sheets → CSV Público → Refresco automático {REFRESH_MS/1000}s
+</div>
+</div>
+);
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+
+</body>
+</html>
